@@ -1,0 +1,114 @@
+/* House design tokens — the one primitive layer for every frontend project.
+   Read with DESIGN.md before any markup or style. Do not add raw lengths
+   where a token exists here.
+
+   Source of every value: Fluent 2 (primary) and Atlassian (secondary).
+   Traceability: references/design-systems.md. Where the house ui-protocol is
+   stricter than a source (16px text floor, 4px multiples), the protocol wins
+   and DESIGN.md records the conflict. Brand colours and font families are
+   NOT defined here: each project sets its own in its DESIGN.md and :root.
+   Copy this file to a project root as tokens.css with ui-design-init. */
+
+:root {
+  /* Colour roles — the five-slot budget from the protocol. A project fills
+     these with its brand values. Never add a sixth in :root. */
+  /* --bg: ; --surface: ; --text: ; --text-muted: ; --accent: ; */
+
+  /* Spacing — 4px base (Fluent 2 ramp; Atlassian 8px subset; Carbon/Ant).
+     Values: 4 8 12 16 20 24 28 32 40 48 56 64 80 96 128 160.
+     Use for padding, margin and gap only. 128 is the protocol step. */
+  --space-0: 0;          /* Fluent sizeNone */
+  --space-4: 0.25rem;    /* Fluent 4, Atlassian space.050, Carbon 4 */
+  --space-8: 0.5rem;     /* Fluent 8, Atlassian space.100, Carbon 8, Ant 8 */
+  --space-12: 0.75rem;   /* Fluent 12, Atlassian space.150, Carbon 12 */
+  --space-16: 1rem;      /* Fluent 16, Atlassian space.200, Carbon 16, Ant 16 */
+  --space-20: 1.25rem;   /* Fluent 20, Atlassian space.250 */
+  --space-24: 1.5rem;    /* Fluent 24, Atlassian space.300, Carbon 24, Ant 24 */
+  --space-28: 1.75rem;   /* Fluent 28 */
+  --space-32: 2rem;      /* Fluent 32, Atlassian space.400, Carbon 32, Ant 32 */
+  --space-40: 2.5rem;    /* Fluent 40, Atlassian space.500, Carbon 40, Ant 40 */
+  --space-48: 3rem;      /* Fluent 48, Atlassian space.600, Carbon 48, Ant 48 */
+  --space-56: 3.5rem;    /* Fluent 56 */
+  --space-64: 4rem;      /* Fluent 64, Atlassian space.800, Carbon 64 */
+  --space-80: 5rem;      /* Atlassian space.1000, Carbon 80, Ant 80 */
+  --space-96: 6rem;      /* Carbon 96, protocol step */
+  --space-128: 8rem;     /* protocol step */
+  --space-160: 10rem;    /* Carbon 160, protocol step */
+
+  /* Shape — Atlassian radius scale. Nested corners stay concentric:
+     outer = inner + padding. Focus ring radius = element radius + 2px. */
+  --radius-xs: 0.125rem; /* 2px: badges, checkboxes, key caps */
+  --radius-sm: 0.25rem;  /* 4px: tags, tooltips, compact buttons */
+  --radius-md: 0.375rem; /* 6px: buttons, inputs, selects, nav items */
+  --radius-lg: 0.5rem;   /* 8px: cards, menus, floating UI */
+  --radius-xl: 0.75rem;  /* 12px: modals, tables, large containers */
+  --radius-2xl: 1rem;    /* 16px: video, hero frames */
+  --radius-full: 999px;  /* avatars, pills, dividers */
+
+  /* Border and focus — Atlassian border widths. */
+  --border-width: 1px;
+  --border-width-selected: 2px;
+  --border-width-focused: 2px;
+  --focus-offset: 2px;
+
+  /* Type — Fluent 2 web ramp (px / line px): 16/22, 20/26, 24/32, 28/36,
+     32/40, 40/52, 68/92. Fluent Caption 12 and Body 14 sit below the
+     protocol 16px floor and are replaced by --text-label. Line heights are
+     unitless; body takes the protocol 1.5. --text-code keeps Atlassian 12px. */
+  --text-code: 0.75rem;       /* 12px: code, commands, IDs only */
+  --leading-code: 1.67;       /* Atlassian 12/20 */
+  --text-label: 1rem;         /* 16px: smallest UI text, buttons, labels */
+  --leading-label: 1.375;     /* Fluent 16/22 */
+  --text-body: 1.125rem;      /* 18px: default body (Fluent Body large 18/24 + protocol) */
+  --leading-body: 1.5;        /* protocol body 1.45–1.5 */
+  --text-subtitle: 1.25rem;   /* 20px: Fluent Subtitle 1 */
+  --leading-subtitle: 1.3;    /* 20/26 */
+  --text-title-sm: 1.5rem;    /* 24px: Fluent Title 3 */
+  --leading-title-sm: 1.333;  /* 24/32 */
+  --text-title: 1.75rem;      /* 28px: Fluent Title 2 */
+  --leading-title: 1.286;     /* 28/36 */
+  --text-title-lg: 2rem;      /* 32px: Fluent Title 1 */
+  --leading-title-lg: 1.25;   /* 32/40 */
+  --text-display: 2.5rem;     /* 40px: Fluent Large Title */
+  --leading-display: 1.3;     /* 40/52 */
+  --text-hero: 4.25rem;       /* 68px: Fluent Display */
+  --leading-hero: 1.1;        /* protocol display 1.0–1.2; Fluent 68/92 is 1.35 */
+
+  /* Breakpoints — Fluent 2 size classes (px to rem). CSS media queries
+     cannot read custom properties; write the same rem literal there. */
+  --bp-sm: 30rem;      /* 480: small 320–479 becomes medium 480–639 */
+  --bp-md: 40rem;      /* 640: medium becomes large 640–1023 */
+  --bp-lg: 64rem;      /* 1024: large becomes x-large 1024–1365 */
+  --bp-xl: 85.375rem;  /* 1366: x-large becomes xx-large 1366–1919 */
+  --bp-2xl: 120rem;    /* 1920: xx-large becomes xxx-large */
+
+  /* Grid — Atlassian column, gutter and margin values mapped onto the
+     Fluent breakpoints. Fixed grids include margins in their max width. */
+  --grid-columns: 12;
+  --grid-gutter: var(--space-16);       /* 16px at 1024 and up */
+  --grid-margin: var(--space-32);       /* 32px at 1024 and up */
+  --grid-gutter-small: var(--space-12); /* 12px under 1024 */
+  --grid-margin-small: var(--space-16); /* 16px under 1024 */
+  --grid-max-wide: 81rem;               /* 1296: Atlassian fixed-wide, margins included */
+  --grid-max-narrow: 54rem;             /* 864: Atlassian fixed-narrow, long-form */
+  --measure: 65ch;                      /* protocol reading measure */
+
+  /* Component dimensions — official targets and icon sizes. */
+  --size-touch: 2.75rem;   /* 44px: Fluent web/iOS touch target */
+  --size-target-min: 1.5rem; /* 24px: Atlassian/WCAG 2.5.8 minimum target */
+  --size-icon-sm: 0.75rem; /* 12px: Atlassian small icon */
+  --size-icon: 1rem;       /* 16px: Atlassian default icon */
+  --size-tile-sm: 1.25rem; /* 20px: Atlassian icon tile */
+  --size-tile: 1.5rem;     /* 24px */
+  --size-tile-md: 2rem;    /* 32px */
+  --size-tile-lg: 2.5rem;  /* 40px */
+  --size-tile-xl: 3rem;    /* 48px */
+  --size-input-font: 1rem; /* 16px: no zoom on mobile focus */
+
+  /* Stacking — one z-index scale per protocol. */
+  --z-base: 0;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+}

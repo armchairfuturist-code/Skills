@@ -1,0 +1,300 @@
+#!/usr/bin/env node
+/* ui-visual-check — render a page in headless Chromium, take screenshots at the
+   house breakpoints, and measure what DESIGN.md says must hold.
+
+   Usage: ui-visual-check <url|file.html> [--out DIR] [--widths 1440,1024,768,390,320] [--no-shots]
+   Writes <out>/<width>.png, report.json and report.md. Exit 1 on any finding.
+
+   Checks: horizontal overflow, elements past the viewport edge, clipped text,
+   text under 16px (code 12px), tap targets under 44px on phone widths, input
+   font under 16px, heading order and count, spacing not a multiple of 4,
+   radius outside the Atlassian scale, page width vs grid margin. */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { pathToFileURL } = require('url');
+const { createRequire } = require('module');
+
+function loadPlaywright() {
+  const home = process.env.HOME;
+  const req = createRequire(path.join(process.cwd(), 'noop.js'));
+  const cands = [process.env.UI_PLAYWRIGHT_CORE].filter(Boolean);
+  // any playwright-core in this project or an ancestor
+  try { cands.push(require.resolve('playwright-core')); } catch (_) {}
+  // npx cache installs, newest first
+  const npx = path.join(home, '.npm', '_npx');
+  try {
+    for (const d of fs.readdirSync(npx)) {
+      cands.push(path.join(npx, d, 'node_modules', 'playwright-core'));
+    }
+  } catch (_) {}
+  for (const c of cands) {
+    try { return c.endsWith('.js') ? req(c) : req(c); } catch (_) { try { return req(path.join(c, 'index.js')); } catch (_) {} }
+  }
+  throw new Error('playwright-core not found; set UI_PLAYWRIGHT_CORE or npm i playwright-core');
+}
+
+function chromePath() {
+  const home = process.env.HOME;
+  const cands = [process.env.UI_CHROME, '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'].filter(Boolean);
+  const base = path.join(home, '.cache/ms-playwright');
+  try {
+    for (const d of fs.readdirSync(base).filter(d => d.startsWith('chromium')).sort().reverse()) {
+      cands.push(path.join(base, d, 'chrome-linux64/chrome'));
+      cands.push(path.join(base, d, 'chrome-linux/chrome'));
+    }
+  } catch (_) {}
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch (_) {} }
+  throw new Error('no Chromium found; set UI_CHROME');
+}
+
+function parseArgs(argv) {
+  const a = { widths: [1440, 1024, 768, 390, 320], out: null, target: null, shots: true };
+  for (let i = 0; i < argv.length; i++) {
+    const s = argv[i];
+    if (s === '--out') a.out = argv[++i];
+    else if (s === '--widths') a.widths = argv[++i].split(',').map(Number).filter(Boolean);
+    else if (s === '--no-shots') a.shots = false;
+    else if (s === '--help') { console.log('Usage: ui-visual-check <url|file.html> [--out DIR] [--widths 1440,1024,768,390,320] [--no-shots]'); process.exit(0); }
+    else if (!a.target) a.target = s;
+  }
+  if (!a.target) { console.error('ui-visual-check: give a URL or an HTML file'); process.exit(2); }
+  if (!a.out) a.out = path.join(process.env.TMPDIR || '/tmp', 'ui-visual-check-' + Date.now());
+  return a;
+}
+
+function pageProbe() {
+  const ALLOW_RADIUS = new Set([0, 2, 4, 6, 8, 12, 16, 999]);
+  const ALLOW_TEXT = 16, ALLOW_CODE = 12, TOUCH = 44;
+  const iw = window.innerWidth;
+  const body = document.body;
+  const hiddenSr = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2) return true;
+    const cs = getComputedStyle(el);
+    if (cs.clipPath && cs.clipPath.includes('inset(50%')) return true;
+    if (cs.position === 'absolute' && (cs.left === '-9999px' || cs.top === '-9999px')) return true;
+    const c = typeof el.className === 'string' ? el.className : '';
+    return /\b(sr-only|visually-hidden|screen-reader-text)\b/.test(c);
+  };
+  const vis = (el) => {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    return true;
+  };
+  const sel = (el) => {
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    else if (el.className && typeof el.className === 'string') {
+      const c = el.className.trim().split(/\s+/).slice(0, 2).join('.');
+      if (c) s += '.' + c;
+    }
+    return s.slice(0, 70);
+  };
+  const out = { width: iw, overflow: 0, offenders: [], clipped: [], smallText: [], smallTargets: [],
+    inputZoom: [], headings: {}, spacing: [], radius: [], edges: {}, sections: [] };
+
+  out.overflow = Math.max(0, document.documentElement.scrollWidth - iw);
+  const all = Array.from(document.querySelectorAll('body *'));
+  const seenOff = new Set();
+  for (const el of all) {
+    if (!vis(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (out.overflow > 0 && (r.right > iw + 1 || r.left < -1)) {
+      const cs = getComputedStyle(el);
+      if (cs.position === 'fixed' && r.width <= iw) continue;
+      const k = sel(el) + '|' + Math.round(r.right);
+      if (!seenOff.has(k) && out.offenders.length < 12) { seenOff.add(k); out.offenders.push({ el: sel(el), left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) }); }
+    }
+    // clipped text
+    const text = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+    if (text) {
+      const cs = getComputedStyle(el);
+      const clips = cs.overflow !== 'visible' || cs.textOverflow === 'ellipsis';
+      if (clips && !hiddenSr(el) && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 2 && out.clipped.length < 12) {
+        out.clipped.push({ el: sel(el), scroll: el.scrollWidth, client: el.clientWidth });
+      }
+    }
+  }
+
+  // text size floor
+  const seenText = new Set();
+  for (const el of all) {
+    const hasOwn = Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+    if (!hasOwn || !vis(el)) continue;
+    if (hiddenSr(el)) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+    const px = parseFloat(cs.fontSize);
+    const inCode = el.closest('code,pre,kbd,samp') || /^code$|^pre$|^kbd$|^samp$/i.test(el.tagName)
+      || /mono|code|kbd|samp|pre/i.test(typeof el.className === 'string' ? el.className : '')
+      || /mono|ui-monospace|menlo|consolas/i.test(cs.fontFamily || '');
+    const floor = inCode ? ALLOW_CODE : ALLOW_TEXT;
+    if (px < floor - 0.5) {
+      const k = sel(el) + '|' + Math.round(px);
+      if (!seenText.has(k) && out.smallText.length < 12) { seenText.add(k); out.smallText.push({ el: sel(el), px: Math.round(px * 10) / 10 }); }
+    }
+    // radius check
+    const rad = parseFloat(cs.borderTopLeftRadius);
+    if (rad > 0 && !ALLOW_RADIUS.has(Math.round(rad)) && out.radius.length < 10) {
+      out.radius.push({ el: sel(el), radius: Math.round(rad) });
+    }
+  }
+
+  // touch targets and input zoom (phone widths only)
+  if (iw <= 480) {
+    const seenT = new Set();
+    const targets = document.querySelectorAll('a[href],button,input:not([type=hidden]),select,textarea,summary,[role="button"],[role="link"],[tabindex]:not([tabindex="-1"])');
+    for (const el of targets) {
+      if (!vis(el) || hiddenSr(el)) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'inline' && el.closest('p,li,figcaption,label')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < TOUCH - 0.5 || r.height < TOUCH - 0.5) {
+        const k = sel(el) + '|' + Math.round(r.width) + '|' + Math.round(r.height);
+        if (!seenT.has(k) && out.smallTargets.length < 12) { seenT.add(k); out.smallTargets.push({ el: sel(el), w: Math.round(r.width), h: Math.round(r.height) }); }
+      }
+    }
+    for (const el of document.querySelectorAll('input:not([type=hidden]),select,textarea')) {
+      if (!vis(el)) continue;
+      const px = parseFloat(getComputedStyle(el).fontSize);
+      if (px < 16 - 0.5 && out.inputZoom.length < 8) out.inputZoom.push({ el: sel(el), px });
+    }
+  }
+
+  // headings
+  const hs = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6')).filter(vis);
+  const levels = hs.map(h => +h.tagName[1]);
+  out.headings = { h1: levels.filter(l => l === 1).length, count: levels.length, skipped: [] };
+  for (let i = 1; i < levels.length; i++) if (levels[i] - levels[i - 1] > 1) out.headings.skipped.push(levels[i - 1] + '->' + levels[i] + ' at ' + sel(hs[i]));
+
+  // spacing values: authored CSS rules only (UA defaults and resolved auto
+  // margins are not authored values), multiples of 4.
+  const ALLOW_SPACE = [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 160, 44, 24, 2, 999];
+  const SP = /^(padding|margin)(-?(top|right|bottom|left|inline|block|inline-start|inline-end|block-start|block-end))?$|^(row-|column-)?gap$/i;
+  const seenS = new Set();
+  const checkDecl = (prop, val, where) => {
+    if (!SP.test(prop)) return;
+    const pxs = String(val).match(/-?[\d.]+px/g) || [];
+    for (const px of pxs) {
+      const v = parseFloat(px);
+      if (!isFinite(v) || v === 0) continue;
+      if (!ALLOW_SPACE.includes(Math.round(v))) {
+        const k = prop + '|' + v + '|' + where;
+        if (!seenS.has(k) && out.spacing.length < 16) { seenS.add(k); out.spacing.push({ el: where, prop, px: v }); }
+      }
+    }
+  };
+  const walk = (rules, where) => {
+    for (const rule of rules) {
+      if (rule.cssRules && !rule.style) { walk(rule.cssRules, where); continue; }
+      if (!rule.style) continue;
+      const st = rule.style;
+      const where = (rule.selectorText || rule.cssText.slice(0, 40)).slice(0, 60);
+      for (let i = 0; i < st.length; i++) {
+        const prop = st[i];
+        if (st.getPropertyValue && st.getPropertyValue(prop) && (SP.test(prop) || prop === 'gap')) checkDecl(prop, st.getPropertyValue(prop), where);
+      }
+      // shorthands holding a var() expose no longhand value in some engines:
+      // scan the rule's raw text for px lengths on spacing properties.
+      if (/px/.test(rule.cssText) && /(padding|margin|gap)/.test(rule.cssText)) {
+        for (const decl of rule.cssText.replace(/^[^{]*\{/, '').replace(/\}$/, '').split(';')) {
+          const i = decl.indexOf(':');
+          if (i < 0) continue;
+          const prop = decl.slice(0, i).trim(), val = decl.slice(i + 1).trim();
+          if (/^(row-|column-)?gap$|^(padding|margin)(-[a-z-]+)?$/i.test(prop)) checkDecl(prop.replace(/-([a-z])/g, (m, c) => c.toUpperCase()), val, where);
+        }
+      }
+    }
+  };
+  for (const sheet of Array.from(document.styleSheets)) {
+    try { walk(sheet.cssRules, 'stylesheet'); } catch (_) {}
+  }
+  for (const el of document.querySelectorAll('[style]')) {
+    if (!vis(el)) continue;
+    const st = el.style;
+    for (let i = 0; i < st.length; i++) {
+      const prop = st[i];
+      if (SP.test(prop) || prop === 'gap') checkDecl(prop, st.getPropertyValue(prop), sel(el) + ' [style]');
+    }
+  }
+
+  // shared content edges and section gap rhythm
+  const lefts = {};
+  for (const el of document.querySelectorAll('main > *, main section > *:first-child, main h1, main h2, main p, main section')) {
+    if (!vis(el)) continue;
+    const r = el.getBoundingClientRect();
+    const l = Math.round(r.left / 2) * 2;
+    lefts[l] = (lefts[l] || 0) + 1;
+  }
+  out.edges = Object.entries(lefts).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([l, n]) => ({ left: +l, count: n }));
+  const secs = Array.from(document.querySelectorAll('main section, body > section'));
+  for (let i = 0; i < secs.length; i++) {
+    const el = secs[i], cs = getComputedStyle(el), r = el.getBoundingClientRect();
+    out.sections.push({ i, top: Math.round(r.top + scrollY), height: Math.round(r.height),
+      padTop: Math.round(parseFloat(cs.paddingTop)), padBottom: Math.round(parseFloat(cs.paddingBottom)) });
+  }
+  out.docHeight = document.documentElement.scrollHeight;
+  return out;
+}
+
+function severity(m) {
+  const f = [];
+  if (m.overflow > 0) f.push(`horizontal overflow ${m.overflow}px`);
+  for (const o of m.offenders) f.push(`past edge: ${o.el} right ${o.right} (viewport ${m.width})`);
+  for (const c of m.clipped) f.push(`clipped text: ${c.el} ${c.scroll}>${c.client}`);
+  for (const t of m.smallText) f.push(`text under 16px: ${t.el} ${t.px}px`);
+  for (const t of m.smallTargets) f.push(`tap target under 44px: ${t.el} ${t.w}x${t.h}`);
+  for (const t of m.inputZoom) f.push(`input font under 16px: ${t.el} ${t.px}px`);
+  if (m.headings.h1 !== 1) f.push(`h1 count ${m.headings.h1}`);
+  for (const s of m.headings.skipped) f.push(`heading level skipped: ${s}`);
+  for (const s of m.spacing) f.push(`off-scale spacing: ${s.el} ${s.prop} ${s.px}px`);
+  for (const r of m.radius) f.push(`off-scale radius: ${r.el} ${r.radius}px`);
+  return f;
+}
+
+(async () => {
+  const a = parseArgs(process.argv.slice(2));
+  const pw = loadPlaywright();
+  let url = a.target;
+  if (!/^https?:\/\//.test(url)) {
+    const abs = path.resolve(url);
+    if (!fs.existsSync(abs)) { console.error('ui-visual-check: file not found ' + abs); process.exit(2); }
+    url = pathToFileURL(abs).href;
+  }
+  fs.mkdirSync(a.out, { recursive: true });
+  const browser = await pw.chromium.launch({ executablePath: chromePath(), headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  const report = { target: a.target, url, at: new Date().toISOString(), widths: [] };
+  let total = 0;
+  for (const w of a.widths) {
+    const page = await browser.newPage({ viewport: { width: w, height: w < 600 ? 844 : 900 } });
+    try {
+      await page.goto(url, { waitUntil: 'load', timeout: 45000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      const shot = path.join(a.out, `${w}.png`);
+      if (a.shots) await page.screenshot({ path: shot, fullPage: true });
+      const m = await page.evaluate(pageProbe);
+      m.shot = a.shots ? shot : null;
+      m.findings = severity(m);
+      report.widths.push(m);
+      total += m.findings.length;
+      console.log(`\n== ${w}px  ${m.findings.length ? 'FAIL' : 'PASS'}  ${shot}`);
+      for (const f of m.findings) console.log('   ' + f);
+      console.log(`   edges: ${m.edges.map(e => e.left + 'x' + e.count).join(', ') || 'n/a'} | sections: ${m.sections.length} | height: ${m.docHeight}`);
+    } finally { await page.close(); }
+  }
+  await browser.close();
+  fs.writeFileSync(path.join(a.out, 'report.json'), JSON.stringify(report, null, 2));
+  const md = [`# ui-visual-check: ${a.target}`, '', `At: ${report.at}`, ''];
+  for (const m of report.widths) {
+    md.push(`## ${m.width}px: ${m.findings.length ? 'FAIL' : 'PASS'}`, '', m.shot ? `![${m.width}](${m.shot})` : '', '');
+    if (m.findings.length) md.push(...m.findings.map(f => '- ' + f), '');
+    md.push(`Edges: ${m.edges.map(e => e.left + 'px ×' + e.count).join(', ') || 'n/a'}. Sections: ${m.sections.length}. Height: ${m.docHeight}px.`, '');
+  }
+  fs.writeFileSync(path.join(a.out, 'report.md'), md.join('\n'));
+  console.log(`\nreport: ${path.join(a.out, 'report.md')} (${total} finding(s) across ${a.widths.length} widths)`);
+  process.exit(total ? 1 : 0);
+})().catch(e => { console.error('ui-visual-check:', e.message); process.exit(2); });

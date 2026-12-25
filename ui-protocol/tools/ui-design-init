@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""ui-design-init — put the house design system into a project root.
+
+Copies the unified token file (skills/ui-protocol/references/tokens.css) and the
+house DESIGN.md into <project-dir>. Never overwrites an existing file.
+
+Usage: ui-design-init <project-dir>            copy what is missing
+       ui-design-init <project-dir> --check    report state, exit 1 on drift
+       ui-design-init <project-dir> --force    overwrite both files
+Exit 0 written/in sync, 1 drift (--check), 2 error.
+"""
+import os
+import shutil
+import sys
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+CANDIDATES = [
+    os.path.join(os.path.dirname(HERE), "references"),                      # installed as <skill>/scripts/
+    os.path.join(HERE, "references"),                                       # installed beside a references/ dir
+    os.path.join(HOME, ".agents", "skills", "ui-protocol", "references"),   # house skill
+]
+SKILL = next((d for d in CANDIDATES if os.path.isfile(os.path.join(d, "tokens.css"))), CANDIDATES[0])
+SRC = {"tokens.css": os.path.join(SKILL, "tokens.css"),
+       "DESIGN.md": os.path.join(SKILL, "DESIGN.md")}
+
+
+def same(a, b):
+    return os.path.exists(b) and open(a, "rb").read() == open(b, "rb").read()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    target = os.path.abspath(argv[0])
+    check = "--check" in argv
+    force = "--force" in argv
+    if not os.path.isdir(target):
+        print(f"ui-design-init: not a directory: {target}")
+        return 2
+    state, code = [], 0
+    for name, src in SRC.items():
+        dst = os.path.join(target, name)
+        if not os.path.exists(src):
+            print(f"ui-design-init: missing house source {src}")
+            return 2
+        if check:
+            if not os.path.exists(dst):
+                state.append(f"MISSING {name} in {target}"); code = 1
+            elif same(src, dst):
+                state.append(f"IN SYNC {name}")
+            else:
+                state.append(f"DRIFT   {name} differs from {src} (brand layer belongs in :root, not in the scale)"); code = 1
+        elif os.path.exists(dst) and not force:
+            state.append(f"kept    {name} (exists)")
+        else:
+            shutil.copyfile(src, dst)
+            state.append(f"wrote   {name}")
+    for line in state:
+        print(line)
+    if not check and os.path.isdir(target):
+        print("\nNext: fill the Project block at the top of DESIGN.md, and add the five colour roles and font families in the project's :root.")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

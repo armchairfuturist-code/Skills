@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""ui-tokens-check — fails on raw lengths where the house design tokens exist.
+
+Reads CSS and the <style> blocks and style="" attributes of HTML. Checks only
+properties that place spacing, shape, type or component size. A raw px/rem/em
+length fails when a token covers that property; var(), calc()/clamp() built
+from var(), keywords, percentages, ch, fr, vh/dvh/svh and unitless values pass.
+Custom property definitions (the token layer) are not checked.
+
+Usage: ui-tokens-check <file|dir>...   (dirs scanned for .css, .html; skips node_modules, .next, out, dist, build)
+       ui-tokens-check --selftest
+Exit 1 on any finding.
+"""
+import os
+import re
+import sys
+import tempfile
+
+SPACING = re.compile(r"^(?:padding|margin)(?:-(?:top|right|bottom|left|inline|block|inline-start|inline-end|block-start|block-end))?$|^(?:row-|column-)?gap$")
+RADIUS = re.compile(r"^border-(?:top|bottom|start|end)-(?:start|end)-radius$|^border-radius$")
+TYPE = re.compile(r"^font-size$")
+SIZE = re.compile(r"^(?:width|height|min-width|min-height|max-width|max-height)$")
+LENGTH = re.compile(r"(?<![\w-])-?(?:\d+\.?\d*|\.\d+)(px|rem|em)\b")
+SKIP_DIRS = {"node_modules", ".next", "out", "dist", "build", ".git", "coverage"}
+ALLOW_KEYWORDS = {"auto", "0", "none", "inherit", "initial", "unset", "revert", "fit-content",
+                  "max-content", "min-content", "100%", "100dvh", "100svh", "100vh", "100vw",
+                  "100dvw", "1px", "50%", "dvh", "svh", "vh", "vw", "min(100%, 65ch)"}
+
+
+def strip_comments(css):
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+
+
+def ok_value(prop, value, allow_comment):
+    v = value.strip().replace("!important", "").strip()
+    low = v.lower()
+    if not low or low in ALLOW_KEYWORDS:
+        return True
+    if "token-ok:" in allow_comment:
+        return True
+    # tokens and expressions built from tokens
+    if "var(--" in low:
+        # a raw length beside a var inside calc/clamp is still a raw length
+        rest = re.sub(r"var\(--[\w-]+(?:,[^)]*)?\)", "", low)
+        return not LENGTH.search(rest)
+    if re.fullmatch(r"[\d.]+ch|[\d.]+fr|[\d.]+%|[\d.]+(?:dvh|svh|vh|vw|dvw)|[\d.]+", low):
+        return True
+    if re.search(r"^(?:min|max|clamp|calc)\(", low):
+        return not LENGTH.search(low)
+    return not LENGTH.search(low)
+
+
+def decls(css):
+    out = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", strip_comments(css)):
+        sel = m.group(1)
+        if sel.lstrip().startswith("@"):
+            continue
+        for decl in m.group(2).split(";"):
+            if ":" not in decl:
+                continue
+            prop, _, value = decl.partition(":")
+            out.append((sel.strip(), prop.strip().lower(), value.strip()))
+    return out
+
+
+def findings(path):
+    text = open(path, encoding="utf-8", errors="replace").read()
+    if path.endswith((".html", ".htm")):
+        parts = re.findall(r"<style[^>]*>(.*?)</style>", text, re.S | re.I)
+        inline = re.findall(r'style\s*=\s*["\'](.*?)["\']', text, re.S | re.I)
+        css = "\n".join(parts)
+    else:
+        css, inline = text, []
+    bad = []
+    for sel, prop, value in decls(css):
+        if prop.startswith("--"):
+            continue
+        if SPACING.match(prop):
+            if not ok_value(prop, value, ""):
+                bad.append((path, prop, value, "spacing"))
+        elif RADIUS.match(prop):
+            if not ok_value(prop, value, ""):
+                bad.append((path, prop, value, "radius"))
+        elif TYPE.match(prop) or SIZE.match(prop):
+            # a 1px hairline in a width is not a token defect
+            if not ok_value(prop, value, ""):
+                bad.append((path, prop, value, "type" if TYPE.match(prop) else "dimension"))
+    for block in inline:
+        for decl in block.split(";"):
+            if ":" not in decl:
+                continue
+            prop, _, value = decl.partition(":")
+            prop = prop.strip().lower()
+            if prop.startswith("--"):
+                continue
+            if SPACING.match(prop) or RADIUS.match(prop) or TYPE.match(prop) or SIZE.match(prop):
+                if not ok_value(prop, value, block):
+                    bad.append((path, prop, value, "inline"))
+    return bad
+
+
+def collect(paths):
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            for root, dirs, names in os.walk(p):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                for n in sorted(names):
+                    if n.endswith((".css", ".html", ".htm")):
+                        files.append(os.path.join(root, n))
+        elif os.path.isfile(p):
+            files.append(p)
+        else:
+            print(f"{p}: not a file or directory")
+    return files
+
+
+def selftest():
+    cases = [
+        ('a { padding: 16px; }', 1, "raw spacing"),
+        ('a { padding: var(--space-16); }', 0, "token spacing"),
+        ('a { border-radius: 8px; }', 1, "raw radius"),
+        ('a { border-radius: var(--radius-lg); }', 0, "token radius"),
+        ('a { font-size: 1.125rem; }', 1, "raw font size"),
+        ('a { font-size: var(--text-body); }', 0, "token font size"),
+        ('a { width: 320px; }', 1, "raw dimension"),
+        ('a { width: 100%; height: 100dvh; }', 0, "keywords"),
+        (':root { --space-16: 1rem; } a { padding: var(--space-16); }', 0, "token def skipped"),
+        ('a { padding: 0; margin: auto; gap: 0; }', 0, "zero and auto"),
+        ('a { padding: 8px 16px; }', 1, "shorthand raw"),
+        ('a { padding: calc(var(--space-16) + 4px); }', 1, "raw inside calc"),
+        ('a { padding: clamp(var(--space-16), 4vw, var(--space-32)); }', 0, "clamp tokens with vw"),
+        ('@media (min-width: 64rem) { a { padding: var(--space-16); } }', 0, "media prelude skipped"),
+        ('a { line-height: 1.5; letter-spacing: -0.02em; }', 0, "unitless and tracking"),
+        ('a { border: 1px solid var(--line); }', 0, "border not size"),
+    ]
+    problems = []
+    with tempfile.TemporaryDirectory() as d:
+        for i, (css, want, name) in enumerate(cases):
+            p = os.path.join(d, f"c{i}.css")
+            open(p, "w").write(css)
+            got = len(findings(p))
+            if (got > 0) != bool(want):
+                problems.append(f"{name}: expected {'fail' if want else 'pass'}, got {got}")
+    if problems:
+        print("SELFTEST FAIL")
+        for p in problems:
+            print(" ", p)
+        return 1
+    print(f"ui-tokens-check: selftest ok ({len(cases)} fixtures)")
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["--selftest"]:
+        return selftest()
+    if not argv or argv[:1] == ["--help"]:
+        print(__doc__.strip())
+        return 0
+    files = collect(argv)
+    n = 0
+    for f in files:
+        for path, prop, value, kind in findings(f):
+            print(f"{path}: {kind} `{prop}: {value}` uses a raw length; use a house token or add `/* token-ok: reason */`")
+            n += 1
+    if n:
+        print(f"ui-tokens-check: FAIL, {n} raw length(s) in {len(files)} file(s)")
+        return 1
+    print(f"ui-tokens-check: PASS, {len(files)} file(s), no raw lengths in sized properties")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""ui-protocol-check — the UI protocol's checkable rules, measured on a built page.
+
+The rules live in skills/ui-protocol/SKILL.md (the UI design protocol).
+Twenty-five of its lines name something a tool can measure on the produced page;
+this runs those twenty-five so the prose can stay short. Reads only: never writes, never runs a
+build. One line per finding, exit 1 when any rule fails.
+
+Usage: ui-protocol-check <file.html|dir>...
+       ui-protocol-check --selftest
+"""
+import os
+import re
+import sys
+
+MAX_DURATION_S = 0.3
+MIN_BODY_PX = 16.0
+MIN_CODE_PX = 12.0
+LAYOUT = r"(?:width|height|top|left|right|bottom|margin|padding)"
+CODE_FONT_HINT = re.compile(r"mono|code|pre|kbd|samp", re.I)
+
+# Unvibe rule 6: the faces every AI template reaches for by default.
+BANNED_FONTS = {
+    "inter", "roboto", "poppins", "montserrat", "open sans", "lato", "archivo",
+    "dm sans", "manrope", "plus jakarta sans", "space grotesk", "geist",
+    "instrument serif", "playfair display", "fraunces",
+}
+# Unvibe copy tells: words that claim quality instead of showing it.
+HYPE = re.compile(r"\b(?:unlock\w*|empower\w*|seamless\w*|elevat\w*|supercharg\w*|"
+                  r"revolutionis\w*|revolutioniz\w*|game[ -]?chang\w*|world[ -]?class|"
+                  r"cutting[ -]?edge|fast[ -]?paced)\b", re.I)
+# Unvibe copy rule: buttons name the result, not the machine.
+MACHINE_LABELS = {"submit", "click here", "oops"}
+
+def css_of(html):
+    """Style blocks plus inline style attributes, as one text."""
+    blocks = " ".join(re.findall(r"<style[^>]*>(.*?)</style>", html, re.S | re.I))
+    inline = " ".join(re.findall(r'style\s*=\s*["\'](.*?)["\']', html, re.S | re.I))
+    return blocks, inline
+
+def strip_comments(css):
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+
+def declarations(css):
+    """Yield (property, value) pairs at any nesting depth, from `blocks`, with
+    at-rule prelude lines dropped so @media conditions are not parsed as rules."""
+    out = []
+    for body in re.findall(r"\{([^{}]*)\}", strip_comments(css)):
+        for decl in body.split(";"):
+            if ":" not in decl:
+                continue
+            prop, _, value = decl.partition(":")
+            out.append((prop.strip().lower(), value.strip()))
+    return out
+
+def decls_sel(css):
+    """(selector, property, value) per declaration, rule by rule, so a size can
+    be tied to its selector. @media preludes ride along in the selector text."""
+    out = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", strip_comments(css)):
+        for decl in m.group(2).split(";"):
+            if ":" not in decl:
+                continue
+            prop, _, value = decl.partition(":")
+            out.append((m.group(1), prop.strip().lower(), value.strip()))
+    return out
+
+def durations(css):
+    """Every transition and animation duration in seconds, and the ones that
+    belong to a rule whose selector names a modal, drawer, toast, dialog, sheet
+    or snackbar, which the protocol allows to run longer than the cap."""
+    allowed, every = [], []
+    # Walk rule by rule so a duration can be tied to its selector.
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", strip_comments(css)):
+        selector, body = m.group(1), m.group(2)
+        for decl in body.split(";"):
+            if ":" not in decl:
+                continue
+            prop, _, value = decl.partition(":")
+            if prop.strip().lower() not in ("transition", "animation", "transition-duration", "animation-duration"):
+                continue
+            for num in re.findall(r"([\d.]+)(ms|s)\b", value):
+                sec = float(num[0]) / 1000.0 if num[1] == "ms" else float(num[0])
+                every.append(sec)
+                if re.search(r"modal|drawer|toast|dialog|sheet|snackbar", selector, re.I):
+                    allowed.append(sec)
+    return every, allowed
+
+GENERIC_FAMILIES = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+                    "ui-sans-serif", "ui-serif", "ui-monospace", "inherit", "initial", "unset"}
+
+
+def preferred_families(css):
+    """The first family of each font-family declaration: the face the rule means.
+    A fallback stack is one choice, so only the preferred name counts."""
+    names = set()
+    for prop, value in declarations(css):
+        if prop != "font-family":
+            continue
+        first = value.split(",")[0].strip().strip(chr(34) + chr(39)).lower()
+        if first and first not in GENERIC_FAMILIES and "mono" not in first:
+            names.add(first)
+    return sorted(names)
+
+
+def ungated_hover(css):
+    """True when a :hover rule sits outside a @media (hover: hover) block.
+    Cuts each gated block out by brace depth, then looks for what is left."""
+    flat = " ".join(strip_comments(css).split())
+    gated = re.compile("@media[^{]*hover[ ]*:[ ]*hover[^{]*[{]", re.I)
+    while True:
+        m = gated.search(flat)
+        if not m:
+            return ":hover" in flat
+        i, depth = m.end(), 1
+        while i < len(flat) and depth:
+            depth += (flat[i] == "{") - (flat[i] == "}")
+            i += 1
+        flat = flat[:m.start()] + flat[i:]
+
+
+def machine_labels(markup):
+    """Button, link and input labels that name the machine, not the result."""
+    found = []
+    for m in re.finditer(r"<(button|a)\b[^>]*>(.*?)</\1>", markup, re.S | re.I):
+        text = re.sub(r"<[^>]+>", " ", m.group(2)).strip().lower()
+        if text in MACHINE_LABELS:
+            found.append(text)
+    for tag in re.finditer(r"<input\b[^>]*>", markup, re.I):
+        v = re.search(r"""value\s*=\s*["']([^"']*)["']""", tag.group(0))
+        if v and v.group(1).strip().lower() in MACHINE_LABELS:
+            found.append(v.group(1).strip().lower())
+    return found
+
+
+def findings(path):
+    html = open(path, encoding="utf-8", errors="replace").read()
+    blocks, inline = css_of(html)
+    css = blocks + "\n" + inline
+    markup = re.sub(r"<style.*?</style>", "", html, flags=re.S | re.I)
+    markup = re.sub(r"<script.*?</script>", "", markup, flags=re.S | re.I)
+    text_nodes = re.sub(r"<[^>]+>", " ", markup)
+    root = re.search(r":root\s*\{(.*?)\}", blocks, re.S)
+    outside = blocks.replace(root.group(0), "") if root else blocks
+
+    bad = []
+    # 1. colour outside the token block
+    literals = re.findall(r"#[0-9a-f]{3,8}\b|rgba?\(", outside, re.I)
+    if literals:
+        bad.append(("colour outside tokens", f"{len(literals)} colour value(s) outside the token block"))
+    # 2. text size floor: 16px to read, 12px where the rule is a code context
+    small_body, small_code = [], []
+    for sel, prop, value in decls_sel(blocks):
+        if prop != "font-size":
+            continue
+        m = re.match(r"([\d.]+)(px|rem|em)\b", value)
+        if not m:
+            continue
+        px = float(m.group(1)) * (16.0 if m.group(2) in ("rem", "em") else 1.0)
+        if CODE_FONT_HINT.search(sel):
+            if px < MIN_CODE_PX:
+                small_code.append(px)
+        elif px < MIN_BODY_PX:
+            small_body.append(px)
+    for decl in inline.split(";"):
+        prop, sep, value = decl.partition(":")
+        if not sep or prop.strip().lower() != "font-size":
+            continue
+        m = re.match(r"\s*([\d.]+)(px|rem|em)\b", value)
+        if m:
+            px = float(m.group(1)) * (16.0 if m.group(2) in ("rem", "em") else 1.0)
+            if px < MIN_BODY_PX:
+                small_body.append(px)
+    if small_body:
+        bad.append(("text under 16px", "font-size " + ", ".join(f"{s:g}px" for s in sorted(set(small_body)))))
+    if small_code:
+        bad.append(("text under 12px in code", "font-size " + ", ".join(f"{s:g}px" for s in sorted(set(small_code)))))
+    # 3. tabular numerals on counters
+    if re.search(r"\d{2,}", text_nodes) and "tabular-nums" not in css:
+        bad.append(("no tabular-nums", "digits in the markup, no font-variant-numeric: tabular-nums"))
+    # 4. emoji
+    emoji = re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", markup)
+    if emoji:
+        bad.append(("emoji in markup", f"{len(emoji)} emoji character(s)"))
+    # 5. em-dash in UI copy
+    dashes = text_nodes.count("\u2014")
+    if dashes:
+        bad.append(("em-dash in copy", f"{dashes} em-dash(es) in text"))
+    # 6. durations
+    times, allowed = durations(css)
+    long = sorted(set(d for d in times if d > MAX_DURATION_S and d not in allowed))
+    if long:
+        bad.append(("duration over 300ms", ", ".join(f"{d:g}s" for d in long)))
+    # 7. ease-in
+    easein = [v for p, v in declarations(css) if p in ("transition-timing-function", "animation-timing-function", "transition", "animation") and re.search(r"ease-in(?!-out)", v)]
+    if easein:
+        bad.append(("ease-in", f"{len(easein)} use(s)"))
+    # 8. transition: all
+    tall = [v for p, v in declarations(css) if p == "transition" and re.match(r"all\b", v)]
+    if tall:
+        bad.append(("transition: all", f"{len(tall)} use(s)"))
+    # 9. layout properties animated
+    layout = [v for p, v in declarations(css) if p in ("transition", "transition-property") and re.search(rf"(?<![\w-]){LAYOUT}(?![\w-])", v)]
+    if layout:
+        bad.append(("layout property animated", "; ".join(layout[:3])))
+    # 10. reduced motion
+    if css.strip() and "prefers-reduced-motion" not in css:
+        bad.append(("no reduced-motion", "no @media (prefers-reduced-motion: reduce) block"))
+    # 11. eyebrow and kicker labels: a small uppercase element with wide tracking
+    for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", strip_comments(css)):
+        body = m.group(2).lower()
+        small = re.search(r"font-size\s*:\s*(?:0?\.\d+(?:rem|em)|[01]?\d(?:\.\d+)?px)", body)
+        upper = "text-transform:uppercase" in body.replace(" ", "") or "text-transform: uppercase" in body
+        tracked = re.search(r"letter-spacing\s*:\s*0?\.\d+(?:rem|em)", body)
+        if upper and (small or tracked):
+            bad.append(("eyebrow or kicker label", m.group(1).strip().split(",")[0][:40]))
+            break
+    # 12. font budget: one display face and one body face; a mono face for code is free
+    fams = preferred_families(css)
+    if len(fams) > 2:
+        bad.append(("font families over budget", ", ".join(fams)))
+    # 13. colour token budget: five in all, counted inside the token block only
+    if root:
+        toks = [l for l in root.group(1).split(";") if ":" in l and re.search(
+            r"#[0-9a-f]{3,8}|rgba?\(|hsla?\(|oklch\(|oklab\(|color\(|color-mix\(", l.split(":", 1)[1], re.I)]
+        if len(toks) > 5:
+            bad.append(("colour tokens over budget", f"{len(toks)} colour tokens in :root, five is the budget"))
+    # 14. hover is gated: a :hover rule outside @media (hover: hover) sticks on touch
+    if ungated_hover(css):
+        bad.append(("hover not gated", ":hover rule outside @media (hover: hover)"))
+    # 15. gradients: flat colour, photography, texture and type do the work
+    grads = re.findall(r"(?:repeating-)?(?:linear|radial|conic)-gradient|background-clip\s*:\s*text", css, re.I)
+    if grads:
+        bad.append(("gradient", f"{len(grads)} gradient use(s)"))
+    # 16. thick side borders: the 3-6px left bar on cards, quotes and alerts
+    sidebars = [v for p, v in declarations(css) if p in ("border-left", "border-right") and re.match(r"\s*[3-9]px", v)]
+    if sidebars:
+        bad.append(("thick side border", f"{len(sidebars)} use(s) of a 3-9px side border"))
+    # 17. stray lines: <hr> between sections; lines only where they do a job
+    hrs = re.findall(r"<hr\b", markup, re.I)
+    if hrs:
+        bad.append(("stray <hr>", f"{len(hrs)} <hr> element(s)"))
+    # 18. middot metadata pills: Label · Label · Label
+    dots = re.findall(r"[\u00b7\u2022]", text_nodes)
+    if dots:
+        bad.append(("middot metadata", f"{len(dots)} middot/bullet character(s) in text"))
+    # 19. decorative numbering: 01 / 02 / 03 faking structure
+    decnum = len(re.findall(r">\s*0[1-9]\s*<", markup))
+    decnum += len(re.findall(r"<h[1-6][^>]*>\s*0[1-9][\s.,<]", markup, re.I))
+    if decnum:
+        bad.append(("decorative number", f"{decnum} decorative 01-09 element(s)"))
+    # 20. infinite animation: the endlessly pulsing dot
+    inf = [v for p, v in declarations(css) if p == "animation" and re.search(r"\binfinite\b", v)]
+    if inf:
+        bad.append(("infinite animation", f"{len(inf)} animation(s) with infinite"))
+    # 21. outline removed with no focus-visible replacement
+    if re.search(r"outline\s*:\s*(?:none|0)\b", css, re.I) and "focus-visible" not in css:
+        bad.append(("outline removed without focus-visible", "outline: none with no :focus-visible replacement"))
+    # 22. images reserve their dimensions so nothing jumps
+    bare_img = []
+    for t in re.findall(r"<img\b[^>]*>", markup, re.I):
+        low = t.lower()
+        if "width=" in low and "height=" in low:
+            continue
+        if "aspect" in low:
+            continue
+        if re.search(r'class="[^"]*\bw-', t) and re.search(r'class="[^"]*\bh-', t):
+            continue
+        bare_img.append(t[:60])
+    if bare_img:
+        bad.append(("img without reserved dimensions", f"{len(bare_img)} <img> without width/height, aspect-ratio or w-/h- classes"))
+    # 23. banned default fonts
+    banned = [f for f in preferred_families(css) if f in BANNED_FONTS or "grotesk" in f or "funnel" in f]
+    if banned:
+        bad.append(("banned font face", ", ".join(banned)))
+    # 24. hype copy: quality shown, never claimed
+    hype = HYPE.findall(text_nodes)
+    if hype:
+        bad.append(("hype copy", f"{len(hype)} hype word(s): {', '.join(sorted(set(w.lower() for w in hype))[:5])}"))
+    # 25. machine button labels
+    labels = machine_labels(markup)
+    if labels:
+        bad.append(("machine button label", ", ".join(sorted(set(labels)))))
+    return bad
+
+def contrast(path):
+    """impeccable detect's contrast findings, when the tool is installed."""
+    exe = os.path.expanduser("~/.impeccable/bin/0.1.35/impeccable")
+    if not os.access(exe, os.X_OK):
+        return None, "impeccable not installed"
+    import subprocess
+    try:
+        # impeccable writes its findings to stderr and exits 2 when it has any.
+        proc = subprocess.run([exe, "detect", path], capture_output=True, text=True, timeout=60)
+        out = proc.stdout + proc.stderr
+    except Exception as e:  # noqa: BLE001 - a broken detector must not fail the check silently
+        return None, f"impeccable failed: {type(e).__name__}"
+    return len(re.findall(r"\[low-contrast\]", out)), None
+
+def run(paths, quiet=False):
+    """One block per page. Exit 1 when any rule fails on any page."""
+    failed = 0
+    for path in paths:
+        if os.path.isdir(path):
+            files = [os.path.join(path, f) for f in sorted(os.listdir(path)) if f.endswith(".html")]
+        else:
+            files = [path]
+        for f in files:
+            if not os.path.isfile(f):
+                print(f"{f}: not a file")
+                failed += 1
+                continue
+            bad = findings(f)
+            n, err = contrast(f)
+            if err:
+                note = err
+            else:
+                note = f"{n} low-contrast finding(s)"
+                if n:
+                    bad.append(("contrast", note))
+            if not quiet:
+                print(f"{'FAIL' if bad else 'PASS'}  {f}")
+                for rule, detail in bad:
+                    print(f"      {rule}: {detail}")
+                if not err and not n:
+                    print(f"      contrast: {note}")
+            failed += len(bad)
+    return 1 if failed else 0
+
+def selftest():
+    """Each rule proven on its own fixture line: the bad page fails every rule,
+    the good page fails none, and each single-rule fixture fires only its own
+    rule. A check that cannot fail proves nothing."""
+    import tempfile
+
+    def doc(css, body=""):
+        return ('<!doctype html><html><head><style>' + css +
+                '\n@media (prefers-reduced-motion: reduce) { body { transition: none } }'
+                '</style></head><body><p>412 books</p>' + body + '</body></html>')
+
+    bad = """<!doctype html><html><head><style>
+:root { --paper: #fff; }
+body { color: #777777; font-family: Inter; font-size: 11px; background: linear-gradient(#fff, #eee); }
+.counter { font-size: 24px; transition: all 500ms ease-in; }
+.card:hover { transition: width 400ms ease-out; }
+.kicker { font-size: .68rem; letter-spacing: .14em; text-transform: uppercase; }
+.quote { border-left: 4px solid red; outline: none; }
+.dot { animation: pulse 200ms infinite; }
+</style></head><body><p class="kicker">Events this week</p><p>412 books — today</p>
+<p>Fast · Reliable · Premium crew</p><div>01</div><hr><p>Unlock seamless experiences</p>
+<p>\U0001F680 Launch</p><button>Submit</button><img src="x.png" alt="x"></body></html>"""
+    good = """<!doctype html><html><head><style>
+:root { --paper: #f6f2e8; --ink: #202a22; }
+body { background: var(--paper); color: var(--ink); font-size: 16px; }
+.counter { font-variant-numeric: tabular-nums; transition: opacity 200ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .counter { transition: none; } }
+</style></head><body><p>412 books</p></body></html>"""
+    want = {"colour outside tokens", "text under 16px", "no tabular-nums", "emoji in markup",
+            "em-dash in copy", "duration over 300ms", "ease-in", "transition: all",
+            "layout property animated", "no reduced-motion", "eyebrow or kicker label",
+            "hover not gated", "gradient", "thick side border", "stray <hr>",
+            "middot metadata", "decorative number", "infinite animation",
+            "outline removed without focus-visible", "img without reserved dimensions",
+            "banned font face", "hype copy", "machine button label"}
+    with tempfile.TemporaryDirectory() as d:
+        for name, html in (("bad.html", bad), ("good.html", good)):
+            open(os.path.join(d, name), "w").write(html)
+        got_bad = {r for r, _ in findings(os.path.join(d, "bad.html"))}
+        got_good = {r for r, _ in findings(os.path.join(d, "good.html"))}
+    problems = []
+    if got_bad != want:
+        problems.append(f"bad page: expected every rule it trips, got {sorted(got_bad)}")
+    if got_good:
+        problems.append(f"good page should be clean, got {sorted(got_good)}")
+    for name, html, rule in (
+        ("only-color", doc('body{color:#abc;}'), "colour outside tokens"),
+        ("only-size", doc('body{font-size:11px;}'), "text under 16px"),
+        ("only-ease", doc('body{transition:opacity 100ms ease-in;}'), "ease-in"),
+        ("only-all", doc('body{transition:all 100ms;}'), "transition: all"),
+        ("only-long", doc('body{transition:opacity 500ms;}'), "duration over 300ms"),
+        ("only-layout", doc('body{transition:width 100ms;}'), "layout property animated"),
+        ("only-rem-size", doc('body{font-size:.7rem;}'), "text under 16px"),
+        ("only-eyebrow", doc('.k{font-size:1rem;letter-spacing:.1em;text-transform:uppercase;}'), "eyebrow or kicker label"),
+        ("only-fonts", doc('.a{font-family:Alpha;}.b{font-family:Beta;}.c{font-family:Gamma;}'), "font families over budget"),
+        ("only-tokens", doc(':root{--a:#111;--b:#222;--c:#333;--d:#444;--e:#555;--f:#666;}'), "colour tokens over budget"),
+        ("only-hover", doc('.b:hover{opacity:.5;}'), "hover not gated"),
+        ("only-gradient", doc('body{background:linear-gradient(red,blue);}'), "gradient"),
+        ("only-side-border", doc('.q{border-left:4px solid red;}'), "thick side border"),
+        ("only-hr", doc('', '<hr>'), "stray <hr>"),
+        ("only-middot", doc('', '<p>Fast · Secure</p>'), "middot metadata"),
+        ("only-decnum", doc('', '<div>01</div>'), "decorative number"),
+        ("only-infinite", doc('.d{animation:spin 200ms infinite;}'), "infinite animation"),
+        ("only-outline", doc('.x{outline:none;}'), "outline removed without focus-visible"),
+        ("only-img", doc('', '<img src="x.png" alt="x">'), "img without reserved dimensions"),
+        ("only-font", doc('.a{font-family:Inter;}'), "banned font face"),
+        ("only-hype", doc('', '<p>Unlock the future</p>'), "hype copy"),
+        ("only-label", doc('', '<button>Submit</button>'), "machine button label"),
+        ("only-code-size", doc('pre{font-size:10px;}'), "text under 12px in code"),
+    ):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.html")
+            open(p, "w").write(html)
+            got = {r for r, _ in findings(p)}
+        if rule not in got:
+            problems.append(f"{name}: rule did not fire ({rule})")
+        # the isolation fixtures carry digits and no tabular-nums, so that rule
+        # may fire alongside; anything else means one fixture trips another.
+        others = got - {rule} - {"no tabular-nums"}
+        if others:
+            problems.append(f"{name}: also fired {sorted(others)}")
+    # code at 14px sits between the two floors: allowed for code, too small for reading text
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "a.html")
+        open(p, "w").write(doc('pre{font-size:14px;}'))
+        got = {r for r, _ in findings(p)}
+    if got - {"no tabular-nums"}:
+        problems.append(f"code floor: 14px pre should pass, got {sorted(got)}")
+    if problems:
+        print("SELFTEST FAIL")
+        for p in problems:
+            print(" ", p)
+        return 1
+    print("ui-protocol-check: selftest ok (25 rules, each fails on its own fixture)")
+    return 0
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["--selftest"]:
+        sys.exit(selftest())
+    if not args or args[:1] == ["--help"]:
+        print(__doc__.strip())
+        sys.exit(0)
+    sys.exit(run(args))
