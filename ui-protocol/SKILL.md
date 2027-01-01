@@ -225,6 +225,31 @@ Finally run the checker on the built page:
 
 Fix every line it names and re-run until clean. If the checker reports its contrast detector not installed on this machine, calculate contrast yourself and say so. If no browser was available, say which viewports and states you could not verify. A check that was not run is "Not verified", never implied pass.
 
+## Full-app UI/UX audit (existing app, census first)
+
+Use this when the ask is to audit and fix a whole existing app or site, not build a new surface. It sits on top of Phases 1–4; it does not replace the ban list, tokens or checker.
+
+1. **Look first, fix nothing.** Script the sweep: open, screenshot and measure every page, menu and state (hover, expanded, hold-to-show, empty, loading, running, error) on desktop, tablet and phone, light and dark. Read what the script prints, then look at the screenshots yourself. Code-only review is not an audit; a state you could not reach is "Not verified", named.
+2. **Census what renders.** Count every font size, line height, colour, opacity, radius, icon size and gap that actually renders, with frequencies. The rare values are usually mistakes. Resolve inconsistency by majority, or by design taste where majority is itself the mistake, and say which.
+3. **Write the style book.** One short file in the repo (`DESIGN.md` above): Swiss grid, type, spacing, colour and shades, opacity, icons, motion, interaction. One job, one component. One property, one short scale. Professionalise it against best practice, not against the app's current average.
+4. **Apply until every visible corner complies**, through shared components, not page-by-page patches. Lock it with a test that fails when anything goes off the scale; otherwise it drifts back. Plant a fault first to prove the check can fail, then remove the fault.
+5. **Repeat by fault kind.** Each round looks for a kind of fault the last round did not measure; looking at the same thing twice finds nothing. Stop when a fresh round finds nothing.
+
+**Easy-to-miss rules the census must check:**
+
+- **Same semantic level, same design, same behaviour.** Whether two elements sit on the same level is a reasoning and visual-inspection call, not a class-name match. Siblings that look or behave differently need a reason.
+- **Icons match visually, not just by box.** Same-level icons carry the same visual size and weight; logos and marks not drawn to look equal are corrected one by one. An icon and its text share one vertical centre; measure it, 1px is visible.
+- **Only plain text wraps.** Buttons, tabs, labels and chips never wrap. No room: slide it, fade it, or shorten the label. (Longer translations still get room by layout, per Resilience; the control itself does not wrap.)
+- **Everything clickable responds to hover, consistently**, and anything shown on hover is also reachable by touch and keyboard.
+- **No tutorial text on the surface.** Users know their own app; explanations go on hover or focus, essential information never hides there.
+- **No panel takes more space than its content needs.** Empty room inside a panel is a defect, not breathing space.
+- **Old content appears at once.** Cached or returning content never replays its entrance like a slow first load.
+- **What the screen says is true right now.** A running job does not show its next start time; a status, count or time on screen describes the present state, not a scheduled or stale one.
+- **One format** for times, numbers and sizes across the app, through `Intl` where locale applies.
+- **Test the odd widths** (390, 820, 1100, 1440, 1920, plus the house 320/768/1024 sweep), long titles, empty lists and lists of 100.
+
+**How to work the audit:** use real data, but block all writes. Before fixing something odd, check `git log`; it may be on purpose. Every fix leaves a rule in the style book and a check in the test. Decide small things yourself; ask only if it changes what a feature does. Report briefly: what was wrong, what you decided, what you left alone and why, and how to undo it. If you broke something yourself, say so.
+
 ## House design system checks and the visual inspection loop
 
 Run these after every UI change, in this order, and fix every finding before done. A check that was not run is "Not verified".
@@ -240,7 +265,7 @@ If Chromium is missing, `ui-visual-check` exits 2 with a message. Say "Not verif
 
 The check script measures these on the built page, so this file does not restate their mechanics: colour values outside the token block; more than five colour tokens; more than two font families; body text under `16px` (code under `12px`); numerals without `tabular-nums`; emoji as icons; em-dashes in UI copy; transitions over `300ms`; `ease-in`; `transition: all`; animated layout properties; a missing `prefers-reduced-motion` block; uppercase micro-labels; `:hover` rules outside `@media (hover: hover)`; gradients, including gradient text; 3–9px side borders; `<hr>` between sections; middot metadata pills; decorative `01 02 03` numbering; `animation: infinite`; `outline: none` with no `:focus-visible` replacement; `<img>` without reserved dimensions; default fonts (Inter, Roboto, Poppins, Montserrat, Open Sans, Lato, DM Sans, Manrope, Plus Jakarta Sans, Space Grotesk, anything "Grotesk", Geist, Playfair Display, Fraunces, Instrument Serif); hype copy ("unlock", "empower", "seamless", "elevate", "supercharge", "revolutionize", "game-changer", "world-class", "cutting-edge", "fast-paced"); machine button labels ("Submit", "Click here", "Oops"); and low contrast when the installed detector is available. Rules in Phase 3 that no tool can measure honestly (fake people, fake dashboards, glow, icon spam, spacing tokens, Gestalt grouping, badge misuse, non-applicable sections shown, separator-joined words the middot check misses, and chart marks) stay judgement rules: apply them by looking, and say so.
 
-## Sources and limits (read 2026-12-14 via web-excerpt; added rows read 2026-12-16; four skill repos cloned and read 2026-12-22; six official design systems and eleven Google resources read 2026-12-25; Alex's 17-item list read 2026-12-26; 9-library motion and UI review 2026-12-30)
+## Sources and limits (read 2026-12-14 via web-excerpt; added rows read 2026-12-16; four skill repos cloned and read 2026-12-22; six official design systems and eleven Google resources read 2026-12-25; Alex's 17-item list read 2026-12-26; 9-library motion and UI review 2026-12-30; Alex's full-app UI/UX audit prompt 2027-01-01)
 
 Every reference named in the brief was fetched and read. Counts on marketing pages drift: verify before quoting any number from them in product work.
 
@@ -282,3 +307,4 @@ Every reference named in the brief was fetched and read. Counts on marketing pag
 | design.google Google AI visual identity | Article as fetched 2026-12-25 | AI state-signal rule in the visual contract | Brand copying, luminous-gradient default and the 20% claim rejected; gradient ban intact |
 | Alex's 17 UI interaction and form rules (pasted 2026-12-26) | The 17-item list as pasted | Press scale, status in the button, Undo over confirm, patient errors with re-validation on input, magnetic snap, start fast and end slow, forward and back direction, magic corners, blurry to sharp image, optical alignment, balanced headline, soft shadows, edge fade, proximity grouping, split long numbers, accept any format | Shake to find the cursor rejected: the OS owns cursor size and position, and the web cannot detect a shake without a custom cursor; keep it only for a canvas or game cursor that grows on a rapid shake and restores after about 1s |
 | Motion, NumberFlow, Animate UI, Affect UI, Magic UI, React Bits, bezier-easing, dnd kit, Liquid Glass (9-library review, 2026-12-30) | Findings as briefed 2026-12-30: Motion LazyMotion/reducedMotion foundation, NumberFlow rolling digits, Animate UI and React Bits MIT + Commons Clause, Affect UI free cherry-pick vs paid Pro, Magic UI parts bin, and the bezier-easing, dnd kit and Liquid Glass rejects | Phase 2 specialist rows and library decision rule; Phase 3 house motion tokens and guardrails | Licences, free/Pro splits and browser support drift: recheck at adoption. Copy-in pieces need their own accessibility and reduced-motion audit; no piece was re-fetched for this row |
+| Alex's full-app UI/UX audit prompt (pasted 2027-01-01) | The full prompt as pasted: census-first audit, style book, apply-and-lock, repeat by fault kind, easy-to-miss list, working rules | Full-app UI/UX audit section above; only the parts absent here were taken, the rest was already covered by Phases 1–4, tokens and the checker | Original source not independently fetched; applied to all four house sites 2027-01-01, AF screenshots blocked there, so the screenshot rule is stated, not yet proven on every site |
